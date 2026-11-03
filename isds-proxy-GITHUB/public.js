@@ -150,18 +150,19 @@ router.post('/extract', async (req, res) => {
   // Registra il consumo e prepara la risposta
   if (isFirebase) {
     // Modello Firebase: log minimale per-utente (traccia uso senza billing a codice)
-    try { await incrementUsage('firebase:' + fbUser.sub, false); } catch(e) {}
+    try { await incrementUsage('firebase:' + fbUser.sub, false, result.usage); } catch(e) {}
     return res.json({
       ok: true,
       products: result.products,
       billed: { isExtra: false, amountEur: 0 },
       user: { uid: fbUser.sub, email: fbUser.email || null },
-      tokens: result.usage
+      tokens: result.usage,
+      promptVersion: result.promptVersion || null
     });
   }
 
   // Modello a codici (legacy)
-  await incrementUsage(code, isExtra);
+  await incrementUsage(code, isExtra, result.usage);
   const newMonthUsage = (await getUsage(code)).byMonth[currentMonth()];
   const { remaining, isExtra: nextIsExtra } = computeRemaining(entry.piano, newMonthUsage);
   return res.json({
@@ -170,7 +171,8 @@ router.post('/extract', async (req, res) => {
     billed: { isExtra, amountEur: isExtra ? getPlan(entry.piano).extraEur : 0 },
     remaining,
     isNextExtra: nextIsExtra,
-    tokens: result.usage
+    tokens: result.usage,
+    promptVersion: result.promptVersion || null
   });
 });
 
