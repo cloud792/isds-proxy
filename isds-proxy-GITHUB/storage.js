@@ -114,8 +114,8 @@ export async function deleteCode(code) {
 
 // Prezzo di listino del modello (USD per 1 MILIONE di token).
 // Aggiornabili via env senza toccare il codice.
-const PRICE_IN_PER_M  = parseFloat(process.env.PRICE_IN_PER_M  || '3');   // input  $/Mtok
-const PRICE_OUT_PER_M = parseFloat(process.env.PRICE_OUT_PER_M || '15');  // output $/Mtok
+const PRICE_IN_PER_M  = parseFloat(process.env.PRICE_IN_PER_M  || '2');   // input  $/Mtok
+const PRICE_OUT_PER_M = parseFloat(process.env.PRICE_OUT_PER_M || '10');  // output $/Mtok
 
 export function costOfTokens(inTok, outTok) {
   const i = (Number(inTok) || 0) / 1e6 * PRICE_IN_PER_M;

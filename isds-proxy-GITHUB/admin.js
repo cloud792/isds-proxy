@@ -166,8 +166,8 @@ router.get('/costs', async (req, res) => {
     ? req.query.month
     : new Date().toISOString().slice(0, 7);
 
-  const PRICE_IN_PER_M  = parseFloat(process.env.PRICE_IN_PER_M  || '3');
-  const PRICE_OUT_PER_M = parseFloat(process.env.PRICE_OUT_PER_M || '15');
+  const PRICE_IN_PER_M  = parseFloat(process.env.PRICE_IN_PER_M  || '2');
+  const PRICE_OUT_PER_M = parseFloat(process.env.PRICE_OUT_PER_M || '10');
 
   let life = { n: 0, inTok: 0, outTok: 0, costUsd: 0 };
   let cur  = { n: 0, inTok: 0, outTok: 0, costUsd: 0 };
@@ -218,7 +218,7 @@ router.get('/costs', async (req, res) => {
   res.json({
     ok: true,
     month,
-    pricing: { inPerM: PRICE_IN_PER_M, outPerM: PRICE_OUT_PER_M, currency: 'USD', model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5' },
+    pricing: { inPerM: PRICE_IN_PER_M, outPerM: PRICE_OUT_PER_M, currency: 'USD', model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5' },
     hasTokenData,            // false = nessuna estrazione dopo l'aggiornamento proxy
     lifetime: {
       n: life.n, inTok: life.inTok, outTok: life.outTok,

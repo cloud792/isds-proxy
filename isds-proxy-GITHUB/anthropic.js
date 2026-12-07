@@ -3,15 +3,19 @@
 // La chiave viene letta da process.env.ANTHROPIC_API_KEY e NON esce mai da qui.
 
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
-const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5';
+// claude-sonnet-4-5 è stato ritirato il 30/11/2026: sostituto raccomandato claude-sonnet-5-5.
+const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
 // Tetto output. Un JSON SDS completo sta ampiamente sotto i 4000 token;
 // 8000 era un margine inutile (non incide sul costo, che si paga sull'output REALE,
 // ma un tetto più basso evita risposte troncate anomale e chiarisce l'intento).
-const MAX_TOKENS = parseInt(process.env.MAX_TOKENS || '8192', 10);
+// Il nuovo modello conta ~30% di token in più per lo stesso testo: margine alzato.
+const MAX_TOKENS = parseInt(process.env.MAX_TOKENS || '12000', 10);
+// Estrazione strutturata: ragionamento minimo (più veloce, meno token di output).
+const EFFORT = process.env.EXTRACT_EFFORT || 'low';
 
 // Marcatore di versione del prompt: compare nella risposta /extract (campo _prompt_version).
 // Serve SOLO per verificare quale build sta girando davvero su Railway.
-const PROMPT_VERSION = 'sez-7-10-16-v5-slim-e2';
+const PROMPT_VERSION = 'sez-7-10-16-v6-s55';
 
 // Prompt di estrazione SDS (identico a quello del client originale).
 // Centralizzato qui in modo che posso aggiornarlo per tutti i clienti con un solo redeploy.
@@ -54,6 +58,7 @@ const CLIENT_MSG = {
   RATE:  'Troppe richieste in poco tempo. Attendi un minuto e riprova (codice RATE).',
   BUSY:  'Servizio di estrazione temporaneamente occupato. Riprova tra poco (codice BUSY).',
   LONG:  'La scheda \u00e8 troppo lunga per un\u2019unica elaborazione. Riprova o contatta l\u2019assistenza (codice LONG).',
+  REF:   'Il documento non pu\u00f2 essere elaborato. Verifica che sia una scheda di sicurezza (codice REF).',
   PARSE: 'Non \u00e8 stato possibile leggere i dati della scheda. Riprova (codice PARSE).'
 };
 function clientError(code, status) {
@@ -61,6 +66,27 @@ function clientError(code, status) {
   err.statusCode = status || 502;
   err.code = code;
   return err;
+}
+
+async function callApi(apiKey, body) {
+  let resp;
+  try {
+    resp = await fetch(ANTHROPIC_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify(body)
+    });
+  } catch (e) {
+    console.error('[extract] servizio di estrazione non raggiungibile:', e.message);
+    throw clientError('NET', 503);
+  }
+  let data = null;
+  try { data = await resp.json(); } catch { data = null; }
+  return { resp, data };
 }
 
 export async function extractSds({ pdfBase64, filename }) {
@@ -73,6 +99,8 @@ export async function extractSds({ pdfBase64, filename }) {
   const body = {
     model: DEFAULT_MODEL,
     max_tokens: MAX_TOKENS,
+    thinking: { type: 'between_tools' },
+    output_config: { effort: EFFORT },
     messages: [{
       role: 'user',
       content: [
@@ -82,24 +110,13 @@ export async function extractSds({ pdfBase64, filename }) {
     }]
   };
 
-  let resp;
-  try {
-    resp = await fetch(ANTHROPIC_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01'
-    },
-    body: JSON.stringify(body)
-    });
-  } catch (e) {
-    console.error('[extract] servizio di estrazione non raggiungibile:', e.message);
-    throw clientError('NET', 503);
+  let { resp, data } = await callApi(apiKey, body);
+  // Se il servizio rifiuta i parametri di ragionamento/effort, riprova una volta senza.
+  if (resp && resp.status === 400 && /thinking|output_config|effort/i.test(String(data?.error?.message || ''))) {
+    console.error('[extract] parametri thinking/effort rifiutati, nuovo tentativo senza:', data?.error?.message);
+    delete body.thinking; delete body.output_config;
+    ({ resp, data } = await callApi(apiKey, body));
   }
-
-  let data = null;
-  try { data = await resp.json(); } catch { data = null; }
 
   if (!resp.ok) {
     // Non propagare messaggi interni Anthropic tali e quali verso il client.
@@ -118,7 +135,12 @@ export async function extractSds({ pdfBase64, filename }) {
   }
 
   // Estrae il JSON pulito dalla risposta (stesso parsing del client originale)
-  const text = (data.content || []).map(b => b.text || '').join('');
+  if (data?.stop_reason === 'refusal') {
+    console.error('[extract] richiesta rifiutata dal servizio');
+    throw clientError('REF', 422);
+  }
+  // Solo i blocchi di testo: eventuali blocchi di ragionamento vengono ignorati.
+  const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('');
   const clean = text.replace(/```json|```/g, '').trim();
   let arr;
   try {
