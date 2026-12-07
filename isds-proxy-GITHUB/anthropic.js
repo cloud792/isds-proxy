@@ -7,11 +7,11 @@ const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5';
 // Tetto output. Un JSON SDS completo sta ampiamente sotto i 4000 token;
 // 8000 era un margine inutile (non incide sul costo, che si paga sull'output REALE,
 // ma un tetto più basso evita risposte troncate anomale e chiarisce l'intento).
-const MAX_TOKENS = parseInt(process.env.MAX_TOKENS || '4096', 10);
+const MAX_TOKENS = parseInt(process.env.MAX_TOKENS || '8192', 10);
 
 // Marcatore di versione del prompt: compare nella risposta /extract (campo _prompt_version).
 // Serve SOLO per verificare quale build sta girando davvero su Railway.
-const PROMPT_VERSION = 'sez-7-10-16-v5-slim';
+const PROMPT_VERSION = 'sez-7-10-16-v5-slim-e2';
 
 // Prompt di estrazione SDS (identico a quello del client originale).
 // Centralizzato qui in modo che posso aggiornarlo per tutti i clienti con un solo redeploy.
@@ -43,9 +43,32 @@ seveso_categoria: se la sez 15 cita il D.Lgs 105/2015 (Seveso) o categorie Seves
 File: ${filename}`;
 }
 
+// Messaggi mostrati al cliente: mai nomi di fornitori, chiavi o costi.
+const CLIENT_MSG = {
+  CFG:   'Servizio di estrazione non configurato. Contatta l\u2019assistenza ERIS (codice CFG).',
+  NET:   'Servizio di estrazione momentaneamente non raggiungibile. Riprova tra qualche minuto (codice NET).',
+  CRD:   'Servizio di estrazione momentaneamente sospeso. Contatta l\u2019assistenza ERIS (codice CRD).',
+  KEY:   'Servizio di estrazione non autorizzato. Contatta l\u2019assistenza ERIS (codice KEY).',
+  MOD:   'Servizio di estrazione da aggiornare. Contatta l\u2019assistenza ERIS (codice MOD).',
+  BIG:   'Il PDF \u00e8 troppo grande o ha troppe pagine. Prova con un file pi\u00f9 leggero (codice BIG).',
+  RATE:  'Troppe richieste in poco tempo. Attendi un minuto e riprova (codice RATE).',
+  BUSY:  'Servizio di estrazione temporaneamente occupato. Riprova tra poco (codice BUSY).',
+  LONG:  'La scheda \u00e8 troppo lunga per un\u2019unica elaborazione. Riprova o contatta l\u2019assistenza (codice LONG).',
+  PARSE: 'Non \u00e8 stato possibile leggere i dati della scheda. Riprova (codice PARSE).'
+};
+function clientError(code, status) {
+  const err = new Error(CLIENT_MSG[code] || ('Errore durante l\u2019estrazione (codice ' + code + ').'));
+  err.statusCode = status || 502;
+  err.code = code;
+  return err;
+}
+
 export async function extractSds({ pdfBase64, filename }) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error('ANTHROPIC_API_KEY non configurata sul server');
+  if (!apiKey) {
+    console.error('[extract] chiave del servizio di estrazione mancante (variabile ANTHROPIC_API_KEY)');
+    throw clientError('CFG', 503);
+  }
 
   const body = {
     model: DEFAULT_MODEL,
@@ -59,7 +82,9 @@ export async function extractSds({ pdfBase64, filename }) {
     }]
   };
 
-  const resp = await fetch(ANTHROPIC_URL, {
+  let resp;
+  try {
+    resp = await fetch(ANTHROPIC_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -67,19 +92,29 @@ export async function extractSds({ pdfBase64, filename }) {
       'anthropic-version': '2023-06-01'
     },
     body: JSON.stringify(body)
-  });
+    });
+  } catch (e) {
+    console.error('[extract] servizio di estrazione non raggiungibile:', e.message);
+    throw clientError('NET', 503);
+  }
 
-  const data = await resp.json();
+  let data = null;
+  try { data = await resp.json(); } catch { data = null; }
 
   if (!resp.ok) {
     // Non propagare messaggi interni Anthropic tali e quali verso il client.
     // Logghiamo lato server e ritorniamo un errore generico.
-    console.error('[anthropic] errore API:', resp.status, data?.error);
-    const msg = data?.error?.message || `Errore Anthropic (HTTP ${resp.status})`;
-    const err = new Error(msg);
-    err.statusCode = resp.status;
-    err.isAnthropic = true;
-    throw err;
+    // Il dettaglio resta SOLO nei log di Railway; al cliente arriva un messaggio neutro con un codice.
+    console.error('[extract] errore servizio:', resp.status, JSON.stringify(data?.error || data));
+    const m = String(data?.error?.message || '').toLowerCase();
+    let code = 'E' + resp.status;
+    if (m.includes('credit') || m.includes('billing')) code = 'CRD';
+    else if (resp.status === 401 || resp.status === 403) code = 'KEY';
+    else if (resp.status === 404 || m.includes('model')) code = 'MOD';
+    else if (resp.status === 413 || m.includes('too large') || m.includes('too long') || m.includes('maximum')) code = 'BIG';
+    else if (resp.status === 429) code = 'RATE';
+    else if (resp.status === 529 || resp.status >= 500) code = 'BUSY';
+    throw clientError(code, code === 'BIG' ? 413 : (code === 'RATE' || code === 'BUSY' ? 503 : 502));
   }
 
   // Estrae il JSON pulito dalla risposta (stesso parsing del client originale)
@@ -90,11 +125,11 @@ export async function extractSds({ pdfBase64, filename }) {
     arr = JSON.parse(clean);
   } catch {
     const m = clean.match(/\[[\s\S]*\]/);
-    if (m) arr = JSON.parse(m[0]);
-    else {
-      const err = new Error('Risposta AI non parsabile come JSON');
-      err.statusCode = 502;
-      throw err;
+    let ok = false;
+    if (m) { try { arr = JSON.parse(m[0]); ok = true; } catch {} }
+    if (!ok) {
+      console.error('[extract] risposta non interpretabile, stop_reason=', data?.stop_reason, 'len=', text.length);
+      throw clientError(data?.stop_reason === 'max_tokens' ? 'LONG' : 'PARSE', 502);
     }
   }
   if (!Array.isArray(arr)) arr = [arr];
